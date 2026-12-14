@@ -80,6 +80,33 @@ jobs:
             [ -n "$hit" ] && echo "OK  $p -> $hit" || echo "MISSING  $p"
           done
 
+      - name: Patch rust host build for GitHub Actions CI
+        # 背景：github-actions 会注入 CI/GITHUB_ACTIONS 环境变量，rust 1.87+ 的
+        # bootstrap(x.py) 在 CI 下禁止 llvm.download-ci-llvm=true，直接 panic：
+        #   "llvm.download-ci-llvm cannot be set to true on CI."
+        # 该 host 包由 Shadowsocks_Rust_Client 依赖触发。这里做两处修补：
+        #   (1) 关闭 CI 专用 LLVM 预编译包下载（旧链接常 404），改为本地编译 LLVM；
+        #   (2) 让 bootstrap 不把当前环境当 CI，绕开上述 panic。
+        run: |
+          cd openwrt
+          RUST_MK=$(find feeds -path '*/lang/rust/Makefile' | head -n1)
+          if [ -z "$RUST_MK" ] || [ ! -f "$RUST_MK" ]; then
+            echo "WARNING: rust Makefile not found; skip patch"
+            exit 0
+          fi
+          echo "Patching $RUST_MK"
+
+          # (1) download-ci-llvm=true -> false
+          sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/g' "$RUST_MK"
+
+          # (2) 在 x.py 调用处追加 --ci false（社区验证的绕过方式），避免重复插入
+          if ! grep -q -- '--ci false \\' "$RUST_MK"; then
+            sed -i '/x\.py \\/a \        --ci false \\' "$RUST_MK"
+          fi
+
+          echo "===== patched rust Makefile (relevant lines) ====="
+          grep -n -E 'download-ci-llvm|--ci false|x\.py' "$RUST_MK" || true
+
       - name: Generate .config
         run: |
           cd openwrt
