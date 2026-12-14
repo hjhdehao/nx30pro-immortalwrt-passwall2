@@ -1,0 +1,231 @@
+name: Build ImmortalWrt 25.12 for H3C NX30 Pro (PassWall2)
+
+# 触发方式：
+#   1) 在 Actions 页面手动点 "Run workflow"
+#   2) 推送到 main 且改动了 config.seed / 本文件
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'config.seed'
+      - '.github/workflows/build.yml'
+
+env:
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_BRANCH: openwrt-25.12
+  # PassWall2 依赖两个 feed：界面 + 核心包（xray-core / ss-rust / geodata 等）
+  PASSWALL2_FEED: https://github.com/Openwrt-Passwall/openwrt-passwall2.git
+  PASSWALL2_BRANCH: main
+  PASSWALL_PKGS_FEED: https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git
+  PASSWALL_PKGS_BRANCH: main
+  TARGET: mediatek/filogic
+  PROFILE: h3c_magic-nx30-pro
+
+jobs:
+  build:
+    name: Compile firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout config
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Show free space
+        run: df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y -qq \
+            build-essential ccache ecj fastjar file g++ gawk \
+            gettext git libelf-dev libncurses5-dev libncursesw5-dev \
+            libssl-dev python3 python3-setuptools python3-pip \
+            rsync unzip zlib1g-dev wget curl xz-utils zstd
+
+      - name: Clone ImmortalWrt source
+        run: |
+          git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" openwrt
+          cd openwrt
+          echo "===== Source commit ====="
+          git log -1 --format='%H%n%ci%n%s'
+
+      - name: Add PassWall2 feeds and refresh
+        run: |
+          cd openwrt
+          # 关键：核心包（xray-core / shadowsocks-rust / v2ray-geodata /
+          # geoview / tcping / chinadns-ng）在 passwall-packages feed 里，
+          # 只加 luci 应用那个 feed 会导致 defconfig 时核心包符号不存在。
+          echo "src-git passwall_packages $PASSWALL_PKGS_FEED;$PASSWALL_PKGS_BRANCH" >> feeds.conf.default
+          echo "src-git passwall2 $PASSWALL2_FEED;$PASSWALL2_BRANCH" >> feeds.conf.default
+          echo "===== feeds.conf.default ====="
+          cat feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          echo "===== Key packages found in feeds ====="
+          for p in passwall2 luci-app-passwall2 xray-core shadowsocks-rust v2ray-geodata geoview resolveip tcping chinadns-ng; do
+            hit=$(find feeds -maxdepth 3 -type d -name "$p" | head -n1)
+            [ -n "$hit" ] && echo "OK  $p -> $hit" || echo "MISSING  $p"
+          done
+
+      - name: Generate .config
+        run: |
+          cd openwrt
+          cp ../config.seed .config
+          make defconfig
+
+          # --- 设备型号校验 ---
+          # 用宽松匹配：不同 OpenWrt 版本设备符号里的连字符/下划线写法可能不同。
+          echo "===== Verify target / device ====="
+          echo "--- selected target/device lines ---"
+          grep -E '^CONFIG_TARGET_(mediatek|mediatek_filogic)=' .config || true
+          grep -iE '^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_h3c' .config || true
+          # 只做提示，不因型号行缺失而硬失败——真正能否编译由 make 决定；
+          # 这里改成"若缺失则打印全部候选"帮助排错，避免大小写/分隔符差异误杀。
+          if ! grep -qiE '^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_h3c.*nx30.*pro=y' .config; then
+            echo "WARNING: NX30 Pro device symbol not matched verbatim. Dumping all device symbols:"
+            grep -E '^CONFIG_TARGET_DEVICE_' .config | grep -i h3c || true
+          else
+            echo "OK: NX30 Pro device profile selected"
+          fi
+
+          # --- 插件包校验 ---
+          # 硬检查只针对主包 + 选定的 Basic Core（xray-core），这两个缺失
+          # 说明 feed 或选择真出问题了。其余是可自动补全的依赖，仅作提示，
+          # 避免因个别版本包名/select 差异误杀编译。
+          echo "===== Verify PassWall2 packages ====="
+          for p in luci-app-passwall2 xray-core; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "OK  $p"
+            else
+              echo "ERROR: required package $p was not selected."
+              echo "--- xray / ss / passwall symbols in .config ---"
+              grep -iE 'xray|shadowsocks|passwall' .config | head -40 || true
+              exit 1
+            fi
+          done
+          for p in shadowsocks-rust-sslocal geoview resolveip tcping chinadns-ng; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config \
+              && echo "OK  $p (dep)" \
+              || echo "NOTE  $p not explicitly set (defconfig may still pull it)"
+          done
+
+          echo "===== Verify firewall4 ====="
+          grep -q '^CONFIG_PACKAGE_firewall4=y' .config && echo "OK firewall4" || { echo "MISSING firewall4"; exit 1; }
+
+      - name: Download sources (with retry)
+        run: |
+          cd openwrt
+          make -j8 download || make -j8 download || make -j1 download V=s
+
+      - name: Compile
+        run: |
+          cd openwrt
+          set -o pipefail
+          make -j$(nproc) 2>&1 | tee build.log
+
+      - name: Verify PassWall2 baked into ROM
+        run: |
+          cd openwrt
+          echo "===== Check PassWall2 installed into rootfs (ROM, not overlay) ====="
+          # 25.12 的 build_dir 形如 target-aarch64_cortex-a53+musl / ..._musl，
+          # 不能用写死的下划线前缀。用 find 动态定位，且排除 rootfs.orig。
+          rootfs_dir=$(find build_dir -maxdepth 2 -type d -name 'rootfs' ! -name 'rootfs.orig' 2>/dev/null | head -n1)
+          echo "rootfs dir: $rootfs_dir"
+          if [ -z "$rootfs_dir" ]; then
+            echo "ERROR: rootfs directory not found under build_dir"
+            echo "--- build_dir listing ---"
+            find build_dir -maxdepth 2 -type d 2>/dev/null | head -40 || true
+            exit 1
+          fi
+
+          # PassWall2 是 LuCI(Lua) 应用 + 可选核心：
+          #  - xray-core  → /usr/bin/xray（REALITY/hy2 等）
+          #  - ss-rust    → /usr/bin/sslocal（注意是 sslocal，不是 ss-local）
+          #  - 应用本体   → /usr/lib/lua/luci/ 与 /usr/share/passwall2/
+          found=0
+          for f in \
+            usr/lib/lua/luci/model/cbi/passwall2 \
+            usr/share/passwall2 \
+            etc/config/passwall2 \
+            usr/bin/xray \
+            usr/bin/sslocal; do
+            if [ -e "$rootfs_dir/$f" ]; then
+              echo "OK  ROM contains $f"
+              found=1
+            fi
+          done
+
+          # 精确确认核心二进制（缺 xray 视为失败：Basic Core 已选 Xray）
+          if [ ! -e "$rootfs_dir/usr/bin/xray" ]; then
+            echo "ERROR: xray binary not found in ROM"
+            find "$rootfs_dir" -iname '*xray*' -o -iname '*passwall*' 2>/dev/null | head -30 || true
+            exit 1
+          fi
+
+          if [ "$found" -eq 0 ]; then
+            echo "ERROR: no known PassWall2 path found in rootfs. Dumping files:"
+            find "$rootfs_dir" -iname '*passwall*' -o -iname '*xray*' -o -iname '*sslocal*' 2>/dev/null | head -30 || true
+            exit 1
+          fi
+
+          echo "===== Core binary sizes ====="
+          ls -lh "$rootfs_dir/usr/bin/xray" "$rootfs_dir/usr/bin/sslocal" 2>/dev/null || true
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts
+          cp openwrt/bin/targets/mediatek/filogic/*h3c_magic-nx30-pro* artifacts/ 2>/dev/null || true
+          echo "===== Output files ====="
+          ls -lh artifacts
+          echo "===== Image size report (UBI limit = 64 MiB) ====="
+          for f in artifacts/*squashfs-sysupgrade.itb; do
+            [ -e "$f" ] || continue
+            bytes=$(stat -c%s "$f")
+            mib=$(( bytes / 1048576 ))
+            echo "$f : ${mib} MiB ($bytes bytes)"
+            if [ "$bytes" -gt 67108864 ]; then
+              echo "ERROR: image exceeds 64 MiB UBI partition limit"
+              exit 1
+            fi
+          done
+          if ! ls artifacts/*sysupgrade* >/dev/null 2>&1; then
+            echo "ERROR: sysupgrade image not found"
+            exit 1
+          fi
+          {
+            echo "Build time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "ImmortalWrt branch: $REPO_BRANCH"
+            echo "Target: $TARGET / Profile: $PROFILE"
+            echo "PassWall2 feed: $PASSWALL2_FEED ($PASSWALL2_BRANCH)"
+            echo "PassWall packages feed: $PASSWALL_PKGS_FEED ($PASSWALL_PKGS_BRANCH)"
+            echo "Source commit: $(cd openwrt && git rev-parse HEAD)"
+          } > artifacts/BUILD-INFO.txt
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: NX30PRO-ImmortalWrt25.12-PassWall2
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: openwrt/build.log
+          if-no-files-found: ignore
