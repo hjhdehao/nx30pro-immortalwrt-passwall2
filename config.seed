@@ -1,0 +1,73 @@
+# ============================================================
+# H3C Magic NX30 Pro / ImmortalWrt 25.12 / PassWall2
+# 目标: mediatek/filogic，profile: h3c_magic-nx30-pro
+# 说明: 最小 seed 配置，workflow 执行 make defconfig 自动补全依赖
+# 重要: 与现有 25.12 固件同代，可直接在 LuCI 上传 sysupgrade 升级
+# ============================================================
+
+# --- 目标平台与设备 ---
+CONFIG_TARGET_mediatek=y
+CONFIG_TARGET_mediatek_filogic=y
+CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_h3c_magic-nx30-pro=y
+
+# --- 基础系统 ---
+CONFIG_TARGET_ROOTFS_SQUASHFS=y
+CONFIG_PACKAGE_luci=y
+CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+
+# --- PassWall2（主代理插件，替代 MeowX：256MB 内存更省）---
+CONFIG_PACKAGE_luci-app-passwall2=y
+# Basic Core 是 choice：aarch64 默认会选 All(xray+sing-box)，体积更大。
+# 这里锁定只选 Xray（REALITY/hy2/VLESS 都靠它），显式关掉另两项。
+CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_Xray=y
+CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_SingBox=n
+CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_All=n
+# SS 节点用轻量 Rust 内核（小内存场景必开）
+CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client=y
+# SSR Libev 客户端（C 内核，同轻量，按需；不需要 SSR 节点可设 n）
+CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client=y
+# 关掉不需要的可选项，压缩固件体积：
+CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy=n
+CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server=n
+CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Server=n
+# 25.12 走 firewall4/nftables，iptables 变体关掉可省一堆包
+CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy=n
+
+# --- 透明代理依赖（nftables 变体由 firewall4 自动选中）---
+CONFIG_PACKAGE_firewall4=y
+CONFIG_PACKAGE_kmod-tun=y
+CONFIG_PACKAGE_kmod-nft-tproxy=y
+CONFIG_PACKAGE_kmod-nft-socket=y
+CONFIG_PACKAGE_kmod-nft-nat=y
+CONFIG_PACKAGE_kmod-inet-diag=y
+CONFIG_PACKAGE_chinadns-ng=y
+CONFIG_PACKAGE_dnsmasq-full=y
+
+# --- PassWall2 LUCI_DEPENDS（显式列出，确保 defconfig 一定选中）---
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_lua=y
+CONFIG_PACKAGE_libuci-lua=y
+CONFIG_PACKAGE_luci-compat=y
+CONFIG_PACKAGE_luci-lib-jsonc=y
+CONFIG_PACKAGE_lyaml=y
+CONFIG_PACKAGE_resolveip=y
+CONFIG_PACKAGE_tcping=y
+CONFIG_PACKAGE_geoview=y
+CONFIG_PACKAGE_v2ray-geoip=y
+CONFIG_PACKAGE_v2ray-geosite=y
+CONFIG_PACKAGE_coreutils=y
+CONFIG_PACKAGE_coreutils-base64=y
+CONFIG_PACKAGE_coreutils-nohup=y
+CONFIG_PACKAGE_coreutils-timeout=y
+CONFIG_PACKAGE_unzip=y
+CONFIG_PACKAGE_jsonfilter=y
+
+# ============================================================
+# 说明：
+# - xray-core / shadowsocks-rust / v2ray-geodata 等核心包来自
+#   passwall-packages feed（已在 build.yml 中添加），不在官方 packages feed。
+# - make defconfig 会自动补全上述包的传递依赖，无需手动全列。
+# - 如需换回 MeowX：改用 mmwx-group/meowx-openwrt feed 并把包换成
+#   meowx-core / meowx / luci-app-meowx（256MB 内存上会吃紧，不推荐）。
+# ============================================================
